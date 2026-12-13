@@ -1,0 +1,149 @@
+name: FilmCut Windows Build (Portable + Setup Installer)
+
+# Fast 1-pass Windows cloud builder (Stage 2): tests run beforehand in Codespaces / VS Code Cloud,
+# so windows-latest skips test suites and compiles static CRT release binaries directly.
+on:
+  push:
+    branches: [fast-build, main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: portable-windows-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  build-windows-portable:
+    name: Build FilmCut Windows x64 (Setup .exe + portable.zip)
+    runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      CARGO_INCREMENTAL: 0
+      FILMCRAFT_BUILD_CHANNEL: stable
+      FILMCRAFT_REQUIRE_WINRES: "1"
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Rust (x86_64-pc-windows-msvc)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Restore Cargo cache
+        uses: Swatinem/rust-cache@v2
+
+      - name: Build static CRT release binaries
+        shell: pwsh
+        run: |
+          $env:CARGO_TARGET_X86_64_PC_WINDOWS_MSVC_RUSTFLAGS = "-C target-feature=+crt-static"
+          cargo build --release --locked -p filmcraft -p filmcraft-cli --target x86_64-pc-windows-msvc
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+      - name: Package Portable ZIP and Setup Installer (.exe)
+        shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $binDir = 'target\x86_64-pc-windows-msvc\release'
+          $portableStage = 'dist\FilmCut-windows-x64-portable'
+          $installStage = 'dist\install-stage'
+          New-Item -ItemType Directory -Force -Path $portableStage, $installStage, 'dist' | Out-Null
+
+          foreach ($stage in @($portableStage, $installStage)) {
+            Copy-Item (Join-Path $binDir 'filmcraft.exe') (Join-Path $stage 'FilmCut.exe')
+            Copy-Item (Join-Path $binDir 'filmcraft-cli.exe') (Join-Path $stage 'FilmCut-cli.exe')
+            foreach ($doc in 'README.md', 'LICENSE-MIT', 'LICENSE-APACHE', 'NOTICE', 'ATTRIBUTION.md') {
+              if (Test-Path -LiteralPath $doc) {
+                Copy-Item -LiteralPath $doc -Destination $stage
+              }
+            }
+          }
+
+          # Portable marker makes FilmCut keep preferences/presets/logs in .\data next to FilmCut.exe.
+          Set-Content -Encoding ascii -Path (Join-Path $portableStage 'portable.txt') -Value @(
+            'FilmCut portable: preferences, presets, logs and crash recovery are kept in .\data',
+            'next to FilmCut.exe. Delete this file to use per-user %APPDATA% instead.'
+          )
+
+          Compress-Archive -Path "$portableStage\*" -DestinationPath 'dist\FilmCut-windows-x64-portable.zip' -Force
+
+          # Locate Inno Setup compiler (pre-installed on windows-latest, fallback to choco if absent).
+          $iscc = Get-Command iscc -ErrorAction SilentlyContinue | Select-Object -ExpandProperty Source
+          if (-not $iscc -and (Test-Path 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe')) {
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+          if (-not $iscc) {
+            choco install innosetup -y --no-progress
+            $iscc = 'C:\Program Files (x86)\Inno Setup 6\ISCC.exe'
+          }
+
+          $version = ((Select-String -Path 'Cargo.toml' -Pattern '^version\s*=\s*"([^"]+)"' | Select-Object -First 1).Matches[0].Groups[1].Value)
+          if (-not $version) { $version = '0.21.1' }
+          $repoRoot = (Resolve-Path '.').Path
+          $stageAbs = (Resolve-Path $installStage).Path
+          $distAbs = (Resolve-Path 'dist').Path
+          $iconAbs = Join-Path $repoRoot 'assets\app-icon\filmcraft.ico'
+
+          $issLines = @(
+            '[Setup]',
+            'AppId={{7E8E6E4C-4B2C-4F6D-9B4C-3C09E84B9A21}',
+            'AppName=FilmCut',
+            "AppVersion=$version",
+            "AppVerName=FilmCut $version",
+            'DefaultDirName={autopf}\FilmCut',
+            'DefaultGroupName=FilmCut',
+            'AllowNoIcons=yes',
+            'PrivilegesRequired=lowest',
+            'PrivilegesRequiredOverridesAllowed=dialog',
+            "OutputDir=$distAbs",
+            'OutputBaseFilename=FilmCut-Setup-windows-x64',
+            "SetupIconFile=$iconAbs",
+            'UninstallDisplayIcon={app}\FilmCut.exe',
+            'Compression=lzma2/normal',
+            'SolidCompression=yes',
+            'WizardStyle=modern',
+            'ArchitecturesAllowed=x64compatible',
+            'ArchitecturesInstallIn64BitMode=x64compatible',
+            '',
+            '[Languages]',
+            'Name: "english"; MessagesFile: "compiler:Default.isl"',
+            '',
+            '[Tasks]',
+            'Name: "desktopicon"; Description: "{cm:CreateDesktopIcon}"; GroupDescription: "{cm:AdditionalIcons}"',
+            '',
+            '[Files]',
+            "Source: `"$stageAbs\*`"; DestDir: `"{app}`"; Flags: ignoreversion recursesubdirs createallsubdirs",
+            '',
+            '[Icons]',
+            'Name: "{group}\FilmCut"; Filename: "{app}\FilmCut.exe"',
+            'Name: "{group}\{cm:UninstallProgram,FilmCut}"; Filename: "{uninstallexe}"',
+            'Name: "{autodesktop}\FilmCut"; Filename: "{app}\FilmCut.exe"; Tasks: desktopicon',
+            '',
+            '[Run]',
+            'Filename: "{app}\FilmCut.exe"; Description: "{cm:LaunchProgram,FilmCut}"; Flags: nowait postinstall skipifsilent'
+          )
+
+          $issPath = Join-Path $distAbs 'FilmCutSetup.iss'
+          Set-Content -Encoding utf8 -Path $issPath -Value ($issLines -join "`r`n")
+          & $iscc $issPath
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+
+          Get-Item 'dist\FilmCut-Setup-windows-x64.exe', 'dist\FilmCut-windows-x64-portable.zip' | Format-Table Name, Length
+
+      - name: Upload FilmCut-windows-x64-portable.zip
+        uses: actions/upload-artifact@v4
+        with:
+          name: FilmCut-windows-x64-portable
+          path: dist/FilmCut-windows-x64-portable.zip
+          if-no-files-found: error
+
+      - name: Upload FilmCut-Setup-windows-x64.exe
+        uses: actions/upload-artifact@v4
+        with:
+          name: FilmCut-Setup-windows-x64-exe
+          path: dist/FilmCut-Setup-windows-x64.exe
+          if-no-files-found: error
